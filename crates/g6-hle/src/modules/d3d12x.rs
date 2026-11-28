@@ -36,6 +36,15 @@ fn host_gpu_failed(what: &str) -> ! {
     unreachable!("the process has ended")
 }
 
+/// Paces the title's frames every `interval`, whatever it asks for (a title
+/// given another frame rate than its own).
+pub fn use_frame_interval(interval: std::time::Duration) {
+    #[cfg(windows)]
+    g6_gpu::frame::use_interval(interval);
+    #[cfg(not(windows))]
+    let _ = interval;
+}
+
 /// Keeps the host's translations of the title's shaders in `dir` (a
 /// folder of the cache) across runs, and its compiled pipelines beside it
 /// (`pipelines`).

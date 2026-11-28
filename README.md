@@ -46,6 +46,15 @@ Performance work of 2026-11-28, same machine, Series S mode, 1920×1080 output, 
 
 Two runs of the same build differ by about 5 ms. A run of the published build, with nothing set, took 149 ms (6.7 fps). In Series X mode at the same output, one run each: 351 ms (2.9 fps) with the earlier behaviour and 225 ms (4.5 fps) with the new defaults; patchy light on a character's hair shows there with both. A hand-played session of the start of the game with these changes showed no visual defect to the player and logged no error, with a median of 5.7 fps in game. **It is still far from playable.** All three changes are on by default; to compare, or to go back: `G6_CARD_BUFFERS_MIN_MB=1` with `G6_CARD_BUFFERS_MB=1024`, `G6_CLAMP_BUDGET=pc` and `G6_INDIRECT_BATCH=0`. They have been tried on one NVIDIA card only.
 
+Later the same day, same machine, scene and mode:
+
+| Three savings in the copies of title memory | Time per frame | Frames per second |
+|---------------------------------------------|----------------|-------------------|
+| Off (two runs) | 154 ms | 6.5 |
+| On (five runs of that evening's builds) | 144 to 149 ms | 6.7 to 6.9 |
+
+A small gain, about 5 %, now on by default: a refresh takes only the written 4 KiB parts of a page, does not take the ends of a range again until they are written, and does not take again what the runtime itself just wrote. `G6_PAGE_PARTS=0`, `G6_RANGE_MEMO=0` and `G6_TAKEN_AFTER_OURS=0` go back. The runs with them showed no difference in the captured pictures and logged no error; a blocky patch on a character's hair showed in one capture of a run without them (seen before, cause not established). Not yet played by hand.
+
 | Phase | Goal |
 |-------|------|
 | 1 | PC porting and initial boot (in progress) |
@@ -93,6 +102,10 @@ Set-Location "$env:LOCALAPPDATA\G6 Runtime"
 ```
 
 It was tested on a copy of the saves without the Series X settings file. To keep your Series X saves and settings apart, set `G6_DATA_DIR` to another folder first.
+
+### Frame rate limit
+
+The console runs the game at 30 frames a second at most. Since 2026-11-28 G6 Runtime removes that limit by default: three places in the game's code are changed in memory when it starts (the file on disk is not touched), and only if all three hold the bytes expected from version 1.0.2.1; otherwise the game keeps its 30. Loading screens then ran at 80 to 780 fps on the test machine. The game scenes measured there are far below 30 fps, so the limit costs them nothing. Without a limit the game halves some amounts it adds once a frame, as it does from 60 frames a second on. If something behaves oddly, `$env:G6_FPS = '30'` restores the console's limit; `60` limits to 60.
 
 ### Experimental: early fetching
 

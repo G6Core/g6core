@@ -35,6 +35,11 @@ pub(crate) struct Shadow {
     /// Per page of title memory from `start`'s on: the write-watch asking
     /// after which it was last copied (0: never).
     copied: Mutex<Vec<u64>>,
+    /// With [`range_memo`]: two ranges of title memory taken whole, the last
+    /// one and the longest, and the asking after which each was. A page a
+    /// range holds in part cannot say so in `copied`. Locked inside
+    /// `copied`'s lock.
+    ranged: Mutex<RangesTaken>,
     /// Whether the memory is write-watched: unknown, yes, no.
     watched: AtomicU8,
     /// Ranges shaders of a submission not yet copied back may be writing:
@@ -1589,6 +1594,97 @@ fn kept_most() -> u64 {
     })
 }
 
+/// Whether a copy remembers ranges it took whole, and takes the pages at
+/// their ends again only once they are written. On by default since
+/// 2026-11-28; `G6_RANGE_MEMO=0` takes them at every refresh.
+///
+/// A page a refreshed range holds only in part is never noted in `copied`:
+/// without this it is copied again at every refresh of the range, written
+/// or not.
+fn range_memo() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("G6_RANGE_MEMO").is_none_or(|v| v != "0"))
+}
+
+/// Ranges `(from, to, asking)` of title memory a copy took whole.
+type RangesTaken = [(usize, usize, u64); 2];
+
+/// The latest asking after which a range of `taken` that holds `[from, to)`
+/// was taken (0: none holds it).
+fn ranged_since(taken: &RangesTaken, from: usize, to: usize) -> u64 {
+    taken.iter().filter(|r| r.0 <= from && to <= r.1).map(|r| r.2).max().unwrap_or(0)
+}
+
+/// `[from, to)` was taken after asking `now`: kept as the last range, and as
+/// the longest if none longer was.
+fn note_range(taken: &mut RangesTaken, from: usize, to: usize, now: u64) {
+    taken[0] = (from, to, now);
+    if to - from >= taken[1].1 - taken[1].0 {
+        taken[1] = (from, to, now);
+    }
+}
+
+/// The bytes of `[from, to)` to take for the pages `pages` (page numbers in
+/// order, with the asking each was last taken at), of each the parts in
+/// `parts` (a bit for each, in the same order): ranges that touch are one.
+fn stale_runs(pages: &[(usize, u64)], parts: &[u16], from: usize, to: usize) -> Vec<(usize, usize)> {
+    const PART: usize = PAGE / crate::watch::PARTS;
+    let mut runs: Vec<(usize, usize)> = Vec::new();
+    for (&(page, _), &bits) in pages.iter().zip(parts) {
+        for part in (0..crate::watch::PARTS).filter(|part| bits >> part & 1 != 0) {
+            let at = page * PAGE + part * PART;
+            let (a, e) = (at.max(from), (at + PART).min(to));
+            if a >= e {
+                continue;
+            }
+            match runs.last_mut() {
+                Some((_, end)) if *end == a => *end = e,
+                _ => runs.push((a, e)),
+            }
+        }
+    }
+    runs
+}
+
+#[cfg(test)]
+mod stale_tests {
+    use super::{PAGE, RangesTaken, note_range, ranged_since, stale_runs};
+    use crate::watch::WHOLE;
+
+    /// Whole pages that touch are one run, as before parts were known, cut
+    /// to the range; of a page known by parts only those are taken.
+    #[test]
+    fn runs_hold_the_parts_named_and_are_cut_to_the_range() {
+        let page = |n: usize| (10 + n, 1);
+        let (from, to) = (10 * PAGE + 100, 15 * PAGE - 100);
+        let whole = stale_runs(&[page(0), page(1), page(3), page(4)], &[WHOLE; 4], from, to);
+        assert_eq!(whole, [(from, 12 * PAGE), (13 * PAGE, to)]);
+        // Parts 0 and 15 of one page, the first part of the next: the last
+        // and the first touch.
+        let some = stale_runs(&[page(1), page(2)], &[1 | 1 << 15, 1], from, to);
+        assert_eq!(some, [(11 * PAGE, 11 * PAGE + 4096), (12 * PAGE - 4096, 12 * PAGE + 4096)]);
+        // Parts outside the range give nothing.
+        assert!(stale_runs(&[page(0)], &[0], from, to).is_empty());
+        assert!(stale_runs(&[(15, 1)], &[WHOLE], from, to).is_empty());
+    }
+
+    #[test]
+    fn a_range_inside_one_taken_whole_is_known_since_then() {
+        let mut taken = RangesTaken::default();
+        assert_eq!(ranged_since(&taken, 100, 200), 0);
+        note_range(&mut taken, 0, 1000, 5);
+        note_range(&mut taken, 2000, 2100, 7);
+        // The longest stays beside the last.
+        assert_eq!(ranged_since(&taken, 100, 200), 5);
+        assert_eq!(ranged_since(&taken, 2000, 2100), 7);
+        assert_eq!(ranged_since(&taken, 900, 1001), 0);
+        // A range both hold is known since the later.
+        note_range(&mut taken, 50, 300, 9);
+        assert_eq!(ranged_since(&taken, 100, 200), 9);
+        assert_eq!(ranged_since(&taken, 400, 500), 5);
+    }
+}
+
 /// The 64 KiB pieces, cut at multiples of 64 KiB of title memory, that
 /// hold offsets `[from, to)` of a copy of memory from `start` on
 /// (`from < to`); piece 0 holds offset 0.
@@ -1849,6 +1945,7 @@ impl Shadow {
             start,
             len,
             copied: Mutex::new(vec![0; pages as usize]),
+            ranged: Mutex::default(),
             watched: AtomicU8::new(0),
             pending: Mutex::default(),
             flights: Mutex::default(),
@@ -2616,14 +2713,25 @@ impl Shadow {
         }
     }
 
+    /// The latest asking after which a range that holds `[from, to)` was
+    /// taken whole (0: none is known). The caller holds `copied`'s lock.
+    fn ranged(&self, from: usize, to: usize) -> u64 {
+        let ranged = self.ranged.lock().unwrap_or_else(|e| e.into_inner());
+        ranged_since(&ranged, from, to)
+    }
+
     /// Copies the pages of `[from, to)` written after their last copy
     /// (`written`: last writes by page, in page order; `now`: this
-    /// asking), whole pages within the buffer.
+    /// asking), whole pages within the buffer, or of each the parts written
+    /// since (`crate::watch::parts_on`).
     fn copy_stale(&self, from: usize, to: usize, now: u64, written: &[(usize, u64)]) -> usize {
         let base = self.start as usize / PAGE;
         let mut copied = self.copied.lock().unwrap_or_else(|e| e.into_inner());
+        let memo = range_memo();
+        let ranged = if memo { self.ranged(from, to) } else { 0 };
         let mut writes = written.iter().peekable();
-        let (mut bytes, mut run) = (0, None);
+        // The pages to take, with the asking the copy last took each at.
+        let mut stale: Vec<(usize, u64)> = Vec::new();
         let last = (to - 1) / PAGE;
         for page in from / PAGE..=last {
             let write = match writes.peek() {
@@ -2634,21 +2742,28 @@ impl Shadow {
                 _ => 0,
             };
             let at = &mut copied[page - base];
-            if *at == 0 || write > *at {
+            let taken = (*at).max(ranged);
+            if taken == 0 || write > taken {
                 // A page only partly in the range is copied in part: it
                 // stays stale for the rest.
                 let (start, end) = (self.start as usize, (self.start + self.len) as usize);
                 if (page * PAGE).max(start) >= from && ((page + 1) * PAGE).min(end) <= to {
                     *at = now;
                 }
-                run.get_or_insert(page);
-            } else if let Some(first) = run.take() {
-                bytes += self.copy((first * PAGE).max(from), (page * PAGE).min(to));
+                stale.push((page, taken));
             }
         }
+        let parts = if crate::watch::parts_on() {
+            crate::watch::parts_written(&stale)
+        } else {
+            vec![crate::watch::WHOLE; stale.len()]
+        };
         // Cut to the range: next to it shaders may be writing the copy.
-        if let Some(first) = run {
-            bytes += self.copy((first * PAGE).max(from), ((last + 1) * PAGE).min(to));
+        let bytes = stale_runs(&stale, &parts, from, to).into_iter().map(|(a, e)| self.copy(a, e)).sum();
+        if memo {
+            // All of the range is in the copy as of this asking.
+            let mut ranged = self.ranged.lock().unwrap_or_else(|e| e.into_inner());
+            note_range(&mut ranged, from, to, now);
         }
         bytes
     }

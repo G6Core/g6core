@@ -33,12 +33,20 @@ use std::sync::Mutex;
 pub(crate) const PAGE: usize = 64 << 10;
 /// The kernel's page, the unit of its answers.
 const KERNEL_PAGE: usize = 4096;
+/// The parts of a page the kernel can name.
+pub(crate) const PARTS: usize = PAGE / KERNEL_PAGE;
+/// All of a page's parts, a bit each.
+pub(crate) const WHOLE: u16 = u16::MAX;
 
 struct Journal {
     /// Numbers the askings; 0 is "never".
     asked: u64,
     /// Page number → the asking that last found it written.
     written: BTreeMap<usize, u64>,
+    /// The same for each of a page's parts, of pages the kernel named by
+    /// parts; a page of `written` that is not here was written whole, as
+    /// far as anyone knows.
+    parts: BTreeMap<usize, [u64; PARTS]>,
     /// Room for the kernel's answer.
     found: Vec<usize>,
     /// Page ranges asked ahead for a submission's refreshes ([`ask_ahead`])
@@ -55,11 +63,73 @@ struct Journal {
 static JOURNAL: Mutex<Journal> = Mutex::new(Journal {
     asked: 0,
     written: BTreeMap::new(),
+    parts: BTreeMap::new(),
     found: Vec::new(),
     ahead: Vec::new(),
     ahead_asked: 0,
     kept: false,
 });
+
+impl Journal {
+    /// Asking `now` found page `page` written, all of it or no one knows
+    /// which of it.
+    fn note_whole(&mut self, page: usize, now: u64) {
+        self.written.insert(page, now);
+        self.parts.remove(&page);
+    }
+
+    /// Asking `now` was told by the kernel of the 4 KiB page at `at`.
+    fn note_part(&mut self, at: usize, now: u64) {
+        let page = at / PAGE;
+        // The parts it did not name stay as the page was written before.
+        let before = self.written.insert(page, now).unwrap_or(0);
+        let parts = self.parts.entry(page).or_insert([before; PARTS]);
+        parts[at % PAGE / KERNEL_PAGE] = now;
+    }
+
+    /// The parts of page `page` written by an asking after `taken`, a bit
+    /// each; all of them for a copy that never took the page (`taken` 0)
+    /// and for a page not known by its parts.
+    fn parts_since(&self, page: usize, taken: u64) -> u16 {
+        match self.parts.get(&page) {
+            Some(parts) if taken != 0 => parts
+                .iter()
+                .enumerate()
+                .filter(|&(_, &at)| at > taken)
+                .fold(0, |bits, (part, _)| bits | 1 << part),
+            _ => WHOLE,
+        }
+    }
+}
+
+/// Whether a refresh takes of a written page only the 4 KiB parts the
+/// kernel named since the copy last took it. On by default since 2026-11-28;
+/// `G6_PAGE_PARTS=0` takes the whole 64 KiB page. What is looked at is
+/// still the page.
+pub(crate) fn parts_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("G6_PAGE_PARTS").is_none_or(|v| v != "0"))
+}
+
+/// Of the pages `(page number, asking the copy took it at)`: the parts of
+/// each to take again ([`Journal::parts_since`]), in the same order.
+pub(crate) fn parts_written(pages: &[(usize, u64)]) -> Vec<u16> {
+    let j = JOURNAL.lock().unwrap_or_else(|e| e.into_inner());
+    pages.iter().map(|&(page, taken)| j.parts_since(page, taken)).collect()
+}
+
+/// Whether an asking that stands for a submission ([`ask_once`]) counts,
+/// after a write of ours ([`wrote`]), as made after that write. On by
+/// default since 2026-11-28; `G6_TAKEN_AFTER_OURS=0` keeps its number.
+///
+/// A page we wrote is noted under a later number than the standing
+/// asking's. A copy that then takes it and is told the standing number
+/// finds the page written at every refresh until the next asking, and
+/// takes it each time.
+fn taken_after_ours() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("G6_TAKEN_AFTER_OURS").is_none_or(|v| v != "0"))
+}
 
 /// Ranges of one submission closer than this are asked about together:
 /// walking the pages between them costs less than another kernel call (a
@@ -222,8 +292,12 @@ pub(crate) fn wrote(at: usize, len: usize) {
     }
     j.asked += 1;
     let now = j.asked;
+    // What is copied from here on holds this write.
+    if taken_after_ours() {
+        j.ahead_asked = now;
+    }
     for page in at / PAGE..at.saturating_add(len).div_ceil(PAGE) {
-        j.written.insert(page, now);
+        j.note_whole(page, now);
     }
 }
 
@@ -279,8 +353,8 @@ fn ask_kernel(j: &mut Journal, first: usize, last: usize) -> bool {
     }
     let now = j.ahead_asked;
     for k in 0..count {
-        let page = j.found[k] / PAGE;
-        j.written.insert(page, now);
+        let at = j.found[k];
+        j.note_part(at, now);
     }
     true
 }
@@ -359,9 +433,13 @@ pub(crate) fn writes(start: usize, end: usize, guarded: bool) -> Option<(u64, Ve
     }
     j.asked += 1;
     let now = j.asked;
-    let pages = j.found[..count].iter().map(|&at| at / PAGE).chain(guarded);
-    for page in pages.collect::<Vec<_>>() {
-        j.written.insert(page, now);
+    for k in 0..count {
+        let at = j.found[k];
+        j.note_part(at, now);
+    }
+    // The guards tell of blocks, not of parts of them.
+    for page in guarded {
+        j.note_whole(page, now);
     }
     Some((
         now,
@@ -1052,6 +1130,64 @@ mod tests {
         );
         // SAFETY: our allocation.
         unsafe { VirtualFree(p as *mut _, 0, MEM_RELEASE) };
+    }
+
+    /// The kernel's answer names 4 KiB pages: a copy that took the 64 KiB
+    /// page after an asking is told the parts written since.
+    #[test]
+    fn written_parts_are_those_written_since_the_copy_took_the_page() {
+        // SAFETY: a fresh write-watched allocation, freed at the end.
+        let p = unsafe {
+            VirtualAlloc(
+                std::ptr::null(),
+                2 * PAGE,
+                MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH,
+                PAGE_READWRITE,
+            )
+        } as usize;
+        assert_ne!(p, 0);
+        let (start, end) = (p, p + 2 * PAGE);
+        let page = p / PAGE + 1;
+        // SAFETY: committed pages of ours.
+        let write = |part: usize| unsafe { ((p + PAGE + part * KERNEL_PAGE + 5) as *mut u8).write(1) };
+        let (taken, _) = writes(start, end, false).expect("watched");
+        write(3);
+        write(9);
+        let (second, written) = writes(start, end, false).expect("watched");
+        assert_eq!(written, [(page, second)]);
+        assert_eq!(parts_written(&[(page, taken)]), [1 << 3 | 1 << 9]);
+        // A copy that never took the page takes it whole.
+        assert_eq!(parts_written(&[(page, 0)]), [WHOLE]);
+        write(0);
+        writes(start, end, false).expect("watched");
+        assert_eq!(parts_written(&[(page, second)]), [1]);
+        assert_eq!(parts_written(&[(page, taken)]), [1 | 1 << 3 | 1 << 9]);
+        // SAFETY: our allocation.
+        unsafe { VirtualFree(p as *mut _, 0, MEM_RELEASE) };
+    }
+
+    /// A page noted whole is whole to every copy that took it before, and
+    /// parts named after it are cut to those from then on.
+    #[test]
+    fn a_page_noted_whole_is_whole_until_parts_are_named_again() {
+        let mut j = Journal {
+            asked: 0,
+            written: BTreeMap::new(),
+            parts: BTreeMap::new(),
+            found: Vec::new(),
+            ahead: Vec::new(),
+            ahead_asked: 0,
+            kept: false,
+        };
+        j.note_part(7 * PAGE + 2 * KERNEL_PAGE, 1);
+        // The first asking that names a page: the rest was never written.
+        assert_eq!(j.parts_since(7, 1), 0);
+        j.note_whole(7, 2);
+        assert_eq!(j.parts_since(7, 1), WHOLE);
+        j.note_part(7 * PAGE + 4 * KERNEL_PAGE, 3);
+        assert_eq!(j.parts_since(7, 1), WHOLE);
+        assert_eq!(j.parts_since(7, 2), 1 << 4);
+        assert_eq!(j.parts_since(8, 2), WHOLE);
     }
 
     /// A kernel read into a guarded view block fails; opened first, it

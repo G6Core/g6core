@@ -106,6 +106,8 @@ pub fn run(
         println!("not executing (pass --execute to start the title)");
         return Ok(());
     }
+    // SAFETY: the image stays mapped, and nothing of it has run yet.
+    unsafe { frame_rate(&image) };
     g6_loader::report_crashes();
     g6_loader::log_crashes_to(temp.with_file_name("crashes.log"));
     g6_hle::runtime::use_console_timers();
@@ -129,6 +131,34 @@ pub fn run(
         .map_err(|_| anyhow::anyhow!("title main thread panicked"))??;
     println!("title exited with {code}");
     Ok(())
+}
+
+/// The title's frame rate (`G6_FPS`: no limit unless set, `30` for the
+/// console's): the title is told it, and our frame clock follows. A program
+/// that is not the build known is left at its 30.
+///
+/// # Safety
+/// No thread runs the image's code yet.
+#[cfg(windows)]
+unsafe fn frame_rate(image: &g6_loader::LoadedImage) {
+    use g6_loader::frame_rate::{SITES, apply, asked_rate, clock_interval_us};
+    let spec = std::env::var("G6_FPS").ok();
+    let Some(rate) = asked_rate(spec.as_deref()) else {
+        println!("frame rate     the title's own, 30 a second");
+        return;
+    };
+    let size = image.info().size_of_image as usize;
+    // SAFETY: the image stays mapped and nothing of it runs yet (the caller).
+    match unsafe { apply(image.base(), size, rate, &SITES) } {
+        Ok(()) => {
+            g6_hle::modules::d3d12x::use_frame_interval(std::time::Duration::from_micros(clock_interval_us(rate)));
+            match rate {
+                0 => println!("frame rate     no limit (G6_FPS=30 for the console's)"),
+                _ => println!("frame rate     {rate} a second at most"),
+            }
+        }
+        Err(why) => println!("frame rate     the title's own, 30 a second: {why}"),
+    }
 }
 
 /// The debugging aids (README): scheduled stack dumps, watched values and

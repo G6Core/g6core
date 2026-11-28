@@ -10,8 +10,8 @@
 //! the clock to presentation if a title paces by them.
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use crate::object::{HRESULT, S_FALSE, S_OK, This};
@@ -35,6 +35,21 @@ struct Clock {
 static CLOCK: Mutex<Option<Clock>> = Mutex::new(None);
 static FRAME: AtomicU64 = AtomicU64::new(0);
 
+/// The interval our clock ticks at in place of the one the title asks for.
+static OVERRIDE: OnceLock<Duration> = OnceLock::new();
+
+/// Ticks every `interval` whatever the title asks for from here on, for a
+/// title given another frame rate than its own (`g6-loader` `frame_rate`):
+/// without the limit it asks for the display's 16.7 ms all the same.
+pub fn use_interval(interval: Duration) {
+    let _ = OVERRIDE.set(interval);
+}
+
+/// The interval to tick at for one the title asks for.
+fn interval_for(asked_by_title: Duration) -> Duration {
+    OVERRIDE.get().copied().unwrap_or(asked_by_title)
+}
+
 /// Serialize tests that advance the global frame or need it to stay fixed across a GPU fence.
 #[cfg(test)]
 pub(crate) static TEST_FRAME_LOCK: Mutex<()> = Mutex::new(());
@@ -53,11 +68,12 @@ pub(crate) extern "system" fn set_interval(
     _period: u32,
     _flags: u32,
 ) -> HRESULT {
-    let interval = match length {
+    let asked_by_title = match length {
         0 => SIXTIETH,
         us => Duration::from_micros(u64::from(us)),
     };
-    tracing::info!(?interval, "frame interval");
+    let interval = interval_for(asked_by_title);
+    tracing::info!(?interval, title = ?asked_by_title, "frame interval");
     // A new interval starts from now, after the last tick handed out.
     let first = LAST
         .iter()
@@ -103,7 +119,7 @@ fn next_tick(kind: u32) -> (u64, Duration) {
     let mut clock = clock();
     let c = clock.get_or_insert_with(|| Clock {
         start: Instant::now(),
-        interval: SIXTIETH,
+        interval: interval_for(SIXTIETH),
         first: 0,
     });
     let elapsed = c.start.elapsed().as_nanos();
