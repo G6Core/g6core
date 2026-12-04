@@ -94,7 +94,12 @@ pub(crate) fn now_ms() -> u64 {
 /// second since the start. Host copies of title memory, staging buffers and
 /// host textures note when they were last used with it.
 pub(crate) fn moment() -> u64 {
-    (crate::frame::current() << 32) | ((now_ms() / 100) & 0xffff_ffff)
+    // The system's tick count, read from memory it keeps up to date: every
+    // draw notes this several times, and the finer clock costs many times as
+    // much for tenths of a second.
+    // SAFETY: no arguments.
+    let ms = unsafe { windows_sys::Win32::System::SystemInformation::GetTickCount64() };
+    (crate::frame::current() << 32) | ((ms / 100) & 0xffff_ffff)
 }
 
 /// Whether `moment` lies at least `ms` milliseconds and `frames` frames
@@ -551,6 +556,8 @@ pub(crate) fn host() -> Option<&'static Host> {
 }
 
 fn create() -> windows::core::Result<Host> {
+    #[cfg(feature = "diagnostics")]
+    crate::copystat::init();
     // SAFETY: plain D3D12 object creation with valid descriptions.
     unsafe {
         // The debug layer only in builds with diagnostics.
@@ -1005,6 +1012,7 @@ type Note = (String, Option<(u64, u64)>);
 type States = std::collections::HashMap<
     usize,
     (u32, u32, std::sync::Arc<crate::resource::HostTexture>),
+    crate::fast::Quick,
 >;
 
 /// What a list does with a depth texture that has a colour twin
@@ -1792,6 +1800,20 @@ struct CardPlan {
     /// With `G6_FETCH_AHEAD`, the copy of the forecast pieces made behind
     /// the submission ([`crate::ahead`]).
     early: Option<Box<EarlyCopy>>,
+    /// The number of the send of title bytes made ahead of the submission
+    /// ([`QUEUE_ORDER`]): once it has run, every send up to that one has.
+    sent_as: u64,
+}
+
+/// Whether the thread that lands flights fetches the pieces on a copy queue
+/// of its own. On the queue of the submissions a fetch runs behind all that
+/// was sent meanwhile: some 5 ms each, and the submitting thread waits for
+/// the landing (the frame went from 141 to 124 ms with the queue of its
+/// own, the pictures unchanged). `G6_FETCH_QUEUE=direct` fetches behind the
+/// submissions, as before.
+fn copy_queue_fetch() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("G6_FETCH_QUEUE").is_none_or(|v| v != "direct"))
 }
 
 /// A plan's early copy: the list that makes it, the memory it comes down to
@@ -1846,9 +1868,9 @@ struct Deferred {
     kept: Vec<windows::core::IUnknown>,
     /// Buffer ranges refreshed since the last title copy (host copy,
     /// address, bytes): refreshing them again would find the same bytes.
-    refreshed: std::collections::HashSet<(usize, usize, usize)>,
+    refreshed: std::collections::HashSet<(usize, usize, usize), crate::fast::Quick>,
     /// Textures whose contents the list brings up to date.
-    textures: std::collections::HashSet<usize>,
+    textures: std::collections::HashSet<usize, crate::fast::Quick>,
     /// Numbered guest memory copies already prepared by this list.
     raw_copies: RawCopyCoverage,
     /// Bottom-of-pipe writes, done once the list has run: address, what,
@@ -2608,6 +2630,17 @@ fn blocked_by(written: &PendingWrites, runs: &[&HostList], count: bool) -> Optio
     None
 }
 
+/// The most changed runs of title bytes put in beside the flights' writes
+/// in one submission before they are settled instead (`G6_STALE_RUNS`).
+///
+/// At 512 two card copies of 5.7 MB each ran out every frame, and the
+/// flights were settled for it: 124 ms a frame against 119 with the limit
+/// out of the way (about 4,000 small copies on the card a frame, for 750).
+fn stale_runs() -> usize {
+    static MOST: OnceLock<usize> = OnceLock::new();
+    *MOST.get_or_init(|| std::env::var("G6_STALE_RUNS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(16384))
+}
+
 /// With flights in the air, after the submission's write-watch asking:
 /// whether `runs` refresh a range of a host copy that a flight's shaders
 /// may write and that the title wrote since it was last copied. The
@@ -2631,7 +2664,7 @@ fn stale_under_flights(runs: &[&HostList]) -> bool {
         // settle is still due where that could not be done. At most this
         // many changed runs go up to copies in the card's memory, each a
         // copy of its own there.
-        let mut runs_left = 512;
+        let mut runs_left = stale_runs();
         return spans.refreshes.iter().any(|(shadow, from, to)| shadow.merge_under_writes(*from, *to - *from, &mut runs_left));
     }
     spans.refreshes.iter().any(|(shadow, from, to)| shadow.stale_under_writes(*from, *to - *from))
@@ -2843,6 +2876,8 @@ fn relay_wait(why: usize, done: impl Fn(&Line) -> bool) {
 /// behind the submission lock), and the memory the pieces come down to.
 struct RelayFetch {
     list: Prelude,
+    /// With [`copy_queue_fetch`], the copy queue the list is for.
+    queue: Option<ID3D12CommandQueue>,
     fence: ID3D12Fence,
     event: HANDLE,
     /// The last value signalled on `fence`.
@@ -3813,6 +3848,7 @@ impl Host {
             lists: used,
             forecast: None,
             early: None,
+            sent_as,
         };
         // Each byte once, as the copy-back joins the declared ranges. The
         // results go behind those of plans still in the air.
@@ -4013,18 +4049,51 @@ impl Host {
 
     /// The relay's own list, fence, event for [`Host::relay_card_back`].
     fn make_relay_fetch(&self) -> Option<RelayFetch> {
-        let list = self.make_prelude()?;
+        let copy = if copy_queue_fetch() { self.make_copy_queue() } else { None };
+        let (queue, list) = match copy {
+            Some((queue, list)) => (Some(queue), list),
+            None => (None, self.make_prelude()?),
+        };
         // SAFETY: plain objects of our own.
         unsafe {
             let fence: ID3D12Fence = self.device.CreateFence(0, D3D12_FENCE_FLAG_NONE).ok()?;
             let event = CreateEventW(None, false, false, None).ok()?;
             Some(RelayFetch {
                 list,
+                queue,
                 fence,
                 event,
                 sent: 0,
                 buffer: None,
             })
+        }
+    }
+
+    /// A queue of the card's copy engine, with a closed list for it.
+    fn make_copy_queue(&self) -> Option<(ID3D12CommandQueue, Prelude)> {
+        // SAFETY: plain object creation.
+        let made: windows::core::Result<(ID3D12CommandQueue, Prelude)> = unsafe {
+            (|| {
+                let queue: ID3D12CommandQueue = self.device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
+                    Type: D3D12_COMMAND_LIST_TYPE_COPY,
+                    ..Default::default()
+                })?;
+                let allocator: ID3D12CommandAllocator = self.device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_COPY)?;
+                let list: ID3D12GraphicsCommandList =
+                    self.device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_COPY, &allocator, None)?;
+                list.Close()?;
+                Ok((queue, (allocator, list)))
+            })()
+        };
+        match made {
+            Ok(made) => {
+                tracing::info!("what shaders wrote is fetched on a copy queue (G6_FETCH_QUEUE=copy)");
+                Some(made)
+            }
+            Err(e) => {
+                tracing::warn!(error = %e, "no copy queue: pieces are fetched behind the submissions");
+                None
+            }
         }
     }
 
@@ -4141,6 +4210,12 @@ impl Host {
         };
         f.sent += 1;
         let ((allocator, list), fence, event, sent) = (f.list.clone(), f.fence.clone(), f.event, f.sent);
+        let beside = f.queue.clone();
+        // On a queue of its own nothing says how far the submissions' queue
+        // has come: only the sends ahead of the flights landed here have
+        // surely arrived. Later ones count as still to come, and their
+        // ranges are left alone.
+        let arrived = plans.iter().map(|p| p.sent_as).max().unwrap_or(0);
         let waiting = std::time::Instant::now();
         // SAFETY: the list's last run was waited for by this thread; live
         // buffers (the copies are held by the plans); the fence and the
@@ -4152,17 +4227,29 @@ impl Host {
                 copy_fetch_runs(&list, &buffer, pieces.iter().map(|(shadow, lo, hi, at)| (&shadow.buffer, *lo, *hi, *at)));
                 list.Close()?;
                 let lists = [Some(list.cast::<ID3D12CommandList>()?)];
-                // In the order of the queue: the sends of title bytes so
-                // far are ahead of this fetch, every later one behind it.
-                let order = QUEUE_ORDER.lock().unwrap_or_else(|e| e.into_inner());
-                self.queue.ExecuteCommandLists(&lists);
-                let after = *order;
-                let position = crate::ahead::position();
-                // Queue the completion before releasing the next upload
-                // or recording the diagnostic clock signal.
-                self.queue.Signal(&fence, sent)?;
-                drop(order);
-                self.card_sent();
+                let (position, after) = match &beside {
+                    Some(queue) => {
+                        let position = crate::ahead::position();
+                        queue.ExecuteCommandLists(&lists);
+                        queue.Signal(&fence, sent)?;
+                        (position, arrived)
+                    }
+                    None => {
+                        // In the order of the queue: the sends of title bytes
+                        // so far are ahead of this fetch, every later one
+                        // behind it.
+                        let order = QUEUE_ORDER.lock().unwrap_or_else(|e| e.into_inner());
+                        self.queue.ExecuteCommandLists(&lists);
+                        let after = *order;
+                        let position = crate::ahead::position();
+                        // Queue the completion before releasing the next
+                        // upload or recording the diagnostic clock signal.
+                        self.queue.Signal(&fence, sent)?;
+                        drop(order);
+                        self.card_sent();
+                        (position, after)
+                    }
+                };
                 fence.SetEventOnCompletion(sent, event)?;
                 WaitForSingleObject(event, INFINITE);
                 Ok((position, after))
@@ -4745,6 +4832,7 @@ impl Host {
     fn submit<'a>(&'a self, mut runs: &[&HostList], late: bool) -> Option<(std::sync::MutexGuard<'a, u64>, Sent, usize)> {
         #[cfg(feature = "diagnostics")]
         let mut called = std::time::Instant::now();
+        crate::cores::submitting();
         // One submission at a time from preparation to copy-back: snapshots
         // and the ranges shaders write are per host copy, not per submission.
         let mut submitted = self.submitted.lock().unwrap_or_else(|e| e.into_inner());
@@ -6496,7 +6584,7 @@ struct Batch {
     /// comparisons a frame.
     index: std::collections::HashMap<usize, usize>,
     /// Staging buffers (by address) refreshed since the last title write.
-    textures: std::collections::HashSet<usize>,
+    textures: std::collections::HashSet<usize, crate::fast::Quick>,
 }
 
 impl Batch {
@@ -6722,6 +6810,14 @@ pub(crate) fn read_into(src: *const u8, dst: &mut [u8]) -> bool {
 /// Copies `len` bytes from `src` to `dst` unless a source page is not
 /// readable.
 pub(crate) fn read(src: *const u8, dst: *mut u8, len: usize) -> bool {
+    // Most of what is read is write-combined memory, which the kernel's read
+    // fetches a few bytes at a time (`crate::stream`).
+    if crate::stream::on() {
+        // SAFETY: the destination is mapped writable memory of `len` bytes
+        // (the guards resolve writes to title views); a source page that
+        // cannot be read ends the copy.
+        return unsafe { crate::stream::copy(src, dst, len) };
+    }
     use windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory;
     use windows_sys::Win32::System::Threading::GetCurrentProcess;
     let mut done = 0;
@@ -8133,6 +8229,68 @@ mod batch {   // Batch::texture_due lives here; `mod tests` is already taken at 
             SIZE >> 20,
             before.as_secs_f64() / after.as_secs_f64()
         );
+    }
+
+    /// What a read of title memory costs through the kernel and by the
+    /// processor itself, for the sizes a frame reads: 12,000 of a constant
+    /// buffer's, and large ones. From write-watched memory, as the title's.
+    /// `cargo test --release -p g6-gpu -- --ignored --nocapture title_read_cost`
+    #[test]
+    #[ignore = "benchmark"]
+    fn title_read_cost() {
+        use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc};
+        const MEM_WRITE_WATCH: u32 = 0x20_0000;
+        const ROOM: usize = 64 << 20;
+        /// Copies by the processor's loads meant for write-combined memory.
+        ///
+        /// # Safety
+        /// Both ranges mapped; `from` and the length multiples of 32.
+        #[target_feature(enable = "avx2")]
+        unsafe fn streamed(from: *const u8, to: *mut u8, bytes: usize) {
+            use std::arch::x86_64::{__m256i, _mm256_storeu_si256, _mm256_stream_load_si256};
+            for at in (0..bytes).step_by(32) {
+                // SAFETY: the caller's contract.
+                unsafe { _mm256_storeu_si256(to.add(at).cast(), _mm256_stream_load_si256(from.add(at).cast::<__m256i>())) };
+            }
+        }
+        let mut to = vec![0u8; ROOM];
+        // Plain and write-combined, as the title asks for most of its memory.
+        for combined in [0u32, 0x400] {
+        // SAFETY: a fresh allocation, committed and kept to the test's end.
+        let from = unsafe { VirtualAlloc(std::ptr::null(), ROOM, MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH, PAGE_READWRITE | combined) }
+            .cast::<u8>();
+        assert!(!from.is_null());
+        // SAFETY: the allocation just made.
+        unsafe { from.write_bytes(1, ROOM) };
+        println!("write-combined: {}", combined != 0);
+        for (bytes, times) in [(256usize, 12_000usize), (512, 12_000), (4096, 2_000), (20 << 10, 200), (1 << 20, 60), (8 << 20, 4)] {
+            let place = |n: usize| (n * 7919 * 64) % (ROOM - bytes);
+            for round in 0..2 {
+                let started = std::time::Instant::now();
+                for n in 0..times {
+                    assert!(super::read(from.wrapping_add(place(n)), to.as_mut_ptr().wrapping_add(place(n)), bytes));
+                }
+                let kernel = started.elapsed();
+                let started = std::time::Instant::now();
+                for n in 0..times {
+                    // SAFETY: both ranges lie in their allocations.
+                    unsafe { std::ptr::copy_nonoverlapping(from.add(place(n)), to.as_mut_ptr().add(place(n)), bytes) };
+                    std::hint::black_box(&to);
+                }
+                let plain = started.elapsed();
+                let started = std::time::Instant::now();
+                for n in 0..times {
+                    let at = place(n) & !31;
+                    // SAFETY: both ranges lie in their allocations.
+                    unsafe { streamed(from.add(at), to.as_mut_ptr().add(at), bytes) };
+                    std::hint::black_box(&to);
+                }
+                if round == 1 {
+                    println!("{times} reads of {bytes} bytes: kernel {kernel:?}, processor {plain:?}, streaming {:?}", started.elapsed());
+                }
+            }
+        }
+        }
     }
 
     #[test]

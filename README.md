@@ -55,6 +55,17 @@ Later the same day, same machine, scene and mode:
 
 A small gain, about 5 %, now on by default: a refresh takes only the written 4 KiB parts of a page, does not take the ends of a range again until they are written, and does not take again what the runtime itself just wrote. `G6_PAGE_PARTS=0`, `G6_RANGE_MEMO=0` and `G6_TAKEN_AFTER_OURS=0` go back. The runs with them showed no difference in the captured pictures and logged no error; a blocky patch on a character's hair showed in one capture of a run without them (seen before, cause not established). Not yet played by hand.
 
+Performance work of 2026-12-03, same machine, Series S mode, 1920×1080 output, automated runs in the same prison scene; nothing removed from the picture:
+
+| Build | Time per frame | Frames per second |
+|-------|----------------|-------------------|
+| Before (three runs) | 147 to 148 ms | 6.8 |
+| Title memory read with streaming loads, results fetched on a copy queue, a wait avoided | 119 to 127 ms (several runs of that evening's builds) | 7.9 to 8.4 |
+
+Most of the memory the game's graphics read is write-combined, which Windows' own read fetches very slowly; reading it with the processor's streaming loads is about 24 times faster in an offline test. `G6_STREAM_READS=0`, `G6_FETCH_QUEUE=direct` and `G6_STALE_RUNS=512` go back. The captured pictures looked as before. Not yet played by hand. **It is still far from playable**: the processor's share of each frame is the limit on this four-core virtual machine.
+
+Optional, off by default, lower detail for the open world (the prison scene gains nothing from the distances): `G6_LOD_SCALE=0.35`, `G6_SMALL_CULL=2.5`, `G6_VEHICLE_LOD_BIAS=1.5` draw detailed models less far; `G6_TITLE_QUALITY=name=value,...` holds the game's quality levels (the names are in `crates/g6-loader/src/quality.rs`, `G6_QUALITY_LOG=1` prints the current ones). Lowering volumetrics, water, lighting, hair, mirror and decal levels by a step saved about 4 ms of card time in the prison scene.
+
 | Phase | Goal |
 |-------|------|
 | 1 | PC porting and initial boot (in progress) |

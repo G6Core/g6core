@@ -2509,6 +2509,48 @@ void work() {
         }
     }
 
+    /// What a frame's traffic between the PC's memory and the card's takes
+    /// of the card's drawing queue: in the prison scene about 92 MB sent up
+    /// in 760 ranges and 54 MB fetched in 1,600.
+    #[test]
+    #[ignore = "a measurement on the card: run it by name with --ignored --nocapture"]
+    fn card_traffic_cost() {
+        let Some(mut rig) = Rig::new() else {
+            eprintln!("no hardware adapter; skipped");
+            return;
+        };
+        const ROOM: u64 = 256 << 20;
+        let pc = pc_buffer(&rig.device, ROOM);
+        let card = buffer(&rig.device, ROOM, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COMMON);
+        for (what, from, to, bytes, ranges) in [("sent up", &pc, &card, 92u64 << 20, 758u64), ("fetched", &card, &pc, 54 << 20, 1600)] {
+            let each = (bytes / ranges) & !3;
+            let mut took = Vec::new();
+            for _ in 0..8 {
+                let l = &rig.list;
+                // SAFETY: an open list, live buffers (promoted from the
+                // common state), every range inside them.
+                unsafe {
+                    l.EndQuery(&rig.stamps, D3D12_QUERY_TYPE_TIMESTAMP, 0);
+                    for k in 0..ranges {
+                        let at = (k * (ROOM / ranges)) & !0xffff;
+                        l.CopyBufferRegion(to, at, from, at, each);
+                    }
+                    l.EndQuery(&rig.stamps, D3D12_QUERY_TYPE_TIMESTAMP, 1);
+                    l.ResolveQueryData(&rig.stamps, D3D12_QUERY_TYPE_TIMESTAMP, 0, 2, &rig.back, 0);
+                }
+                rig.finish();
+                took.push(rig.stamped_ms());
+            }
+            took.sort_by(f64::total_cmp);
+            let ms = took[took.len() / 2];
+            eprintln!(
+                "{what}: {} MB in {ranges} ranges: {ms:.2} ms on the card ({:.1} GB/s)",
+                (each * ranges) >> 20,
+                (each * ranges) as f64 / ms / 1e6
+            );
+        }
+    }
+
     /// What the grouped clamp costs a draw, with its budget in the card's
     /// memory or in the PC's, against the clamp of one record before every
     /// draw; and whether a clamp between draws that have work of their own

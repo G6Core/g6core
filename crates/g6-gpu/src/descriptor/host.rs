@@ -1882,6 +1882,12 @@ impl HostHeap {
     fn keep(&self, index: u32, resource: Option<ID3D12Resource>) {
         let mut kept = self.kept.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(slot) = kept.get_mut(index as usize) {
+            // Mostly the same resource again, which the slot goes on holding:
+            // nothing to set aside.
+            let raw = |r: &Option<ID3D12Resource>| r.as_ref().map(windows::core::Interface::as_raw);
+            if raw(slot) == raw(&resource) {
+                return;
+            }
             // A running submission may still read the old resource through
             // this slot.
             if let Some(old) = std::mem::replace(slot, resource) {

@@ -1820,7 +1820,18 @@ pub(crate) fn let_go_idle() {
             })
             .map(|(key, _)| *key)
             .collect();
-        idle.into_iter().filter_map(|key| map.remove(&key)).collect()
+        if idle.is_empty() {
+            return;
+        }
+        // From here a thread that remembers one of these searches again
+        // ([`lookup`]); one that took it just before shows in the count.
+        windows_changed();
+        idle.into_iter()
+            .filter(|key| map.get(key).is_some_and(|s| Arc::strong_count(s) == 1))
+            .collect::<Vec<_>>()
+            .into_iter()
+            .filter_map(|key| map.remove(&key))
+            .collect()
     };
     if !gone.is_empty() {
         let (went, bytes) = (gone.len(), gone.iter().map(|s| s.len).sum::<u64>());
@@ -3077,6 +3088,9 @@ pub(crate) fn in_place_let_go(at: u64, len: u64) -> u64 {
             .map(|(key, _)| *key)
             .collect();
         gone.extend(keys.into_iter().filter_map(|key| map.remove(&key)));
+        if !gone.is_empty() {
+            windows_changed();
+        }
     }
     {
         // As `lookup` finds a buffer: among the 256 that start below.
@@ -3140,8 +3154,100 @@ pub(crate) fn find_any(address: u64, len: u64) -> Option<Arc<Shadow>> {
     lookup(address, len, true)
 }
 
+/// Changes when a copy of a window outside buffers is made or let go.
+static WINDOW_GENERATION: AtomicU64 = AtomicU64::new(1);
+
+fn windows_changed() {
+    WINDOW_GENERATION.fetch_add(1, Ordering::SeqCst);
+}
+
+/// What a thread found for an ask, good while no buffer and no window was
+/// made or let go since.
+#[derive(Default)]
+struct Known {
+    address: u64,
+    end: u64,
+    /// Whether the ask gave no length, and whether it took any window.
+    how: u8,
+    buffers: u64,
+    windows: u64,
+    copy: std::sync::Weak<Shadow>,
+}
+
+/// Places a thread remembers asks in.
+const KNOWN: usize = 1 << 12;
+
+thread_local! {
+    static LAST: std::cell::RefCell<Vec<Known>> = std::cell::RefCell::new((0..KNOWN).map(|_| Known::default()).collect());
+}
+
+/// Whether a thread remembers its asks: draw after draw asks for the same
+/// ranges, on five recording threads, and each search holds a lock they all
+/// take. `G6_LOOKUP_MEMO=0` searches every time.
+fn remembered() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("G6_LOOKUP_MEMO").is_none_or(|v| v != "0"))
+}
+
+fn known_place(address: u64, end: u64, how: u8) -> usize {
+    let key = (address ^ end.rotate_left(29) ^ u64::from(how)).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    (key >> (u64::BITS - KNOWN.trailing_zeros())) as usize
+}
+
+/// What an ask of a window notes on it: when it was used and what was asked
+/// for. Written only where it changes: five threads ask for the same ones.
+fn note_ask(shadow: &Shadow, address: u64, end: u64, unsized_ask: bool) {
+    let now = crate::host::moment();
+    if shadow.used.load(Ordering::Relaxed) != now {
+        shadow.used.store(now, Ordering::Relaxed);
+    }
+    if shadow.asked[0].load(Ordering::Relaxed) > address {
+        shadow.asked[0].fetch_min(address, Ordering::Relaxed);
+    }
+    if shadow.asked[1].load(Ordering::Relaxed) < end {
+        shadow.asked[1].fetch_max(end, Ordering::Relaxed);
+    }
+    if unsized_ask && shadow.unsized_asks.load(Ordering::Relaxed) == 0 {
+        shadow.unsized_asks.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
 fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
     let end = address.checked_add(len.max(1))?;
+    if !remembered() {
+        return search(address, end, len, any);
+    }
+    let how = u8::from(len <= 1) | u8::from(any) << 1;
+    // Read before the search: a change during it leaves what is noted stale.
+    let buffers = BUFFER_GENERATION.load(Ordering::SeqCst);
+    let windows = WINDOW_GENERATION.load(Ordering::SeqCst);
+    let place = known_place(address, end, how);
+    let known = LAST.with(|last| {
+        let last = last.borrow();
+        let k = &last[place];
+        (k.address == address && k.end == end && k.how == how && k.buffers == buffers && k.windows == windows)
+            .then(|| k.copy.upgrade())
+            .flatten()
+    });
+    if let Some(copy) = known {
+        if !copy.window {
+            return Some(copy);
+        }
+        // A sweep of idle windows ([`let_go_idle`]) bumps the number before
+        // it looks at who holds them: either it sees ours, or we see that.
+        if WINDOW_GENERATION.load(Ordering::SeqCst) == windows {
+            note_ask(&copy, address, end, len <= 1);
+            return Some(copy);
+        }
+    }
+    let copy = search(address, end, len, any)?;
+    LAST.with(|last| {
+        last.borrow_mut()[place] = Known { address, end, how, buffers, windows, copy: Arc::downgrade(&copy) };
+    });
+    Some(copy)
+}
+
+fn search(address: u64, end: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
     let mut map = buffers();
     let key = map
         .range(..=(address, usize::MAX))
@@ -3368,14 +3474,7 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
         named
     };
     // Under the lock, with the handing out: see `let_go_idle`.
-    let note = |shadow: &Shadow| {
-        shadow.used.store(crate::host::moment(), Ordering::Relaxed);
-        shadow.asked[0].fetch_min(address, Ordering::Relaxed);
-        shadow.asked[1].fetch_max(end, Ordering::Relaxed);
-        if unsized_ask {
-            shadow.unsized_asks.fetch_add(1, Ordering::Relaxed);
-        }
-    };
+    let note = |shadow: &Shadow| note_ask(shadow, address, end, unsized_ask);
     if let Some(shadow) = map.get(&(start, len)) {
         note(shadow);
         return Some(shadow.clone());
@@ -3386,6 +3485,7 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
         let shadow = Arc::new(Shadow::placed(placed, start, len, true));
         note(&shadow);
         map.insert((start, len), shadow.clone());
+        windows_changed();
         return Some(shadow);
     }
     let (buffer, data) = host()?.shared_buffer(len)?;
@@ -3421,6 +3521,7 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
     list_carded(&shadow);
     note(&shadow);
     map.insert((start, len), shadow.clone());
+    windows_changed();
     Some(shadow)
 }
 

@@ -28,11 +28,14 @@ G6 Runtime is a modified version of earlier work released under GPL-3.0-or-later
 - Grouped argument passes for indirect draws (on by default since 2026-11-28, `G6_INDIRECT_BATCH=0` turns them off), added on 2026-11-27, follow the idea of commit `ce3c03a` of [readmet3xt-lab/foxhound](https://github.com/readmet3xt-lab/foxhound) (GPL-3.0-or-later, read in [trustno1-coder/VIctory-NVIDIA](https://github.com/trustno1-coder/VIctory-NVIDIA)). The pass over a table of jobs filled while the list is recorded is theirs; the code is written anew around G6's own argument clamp (`crates/g6-gpu/src/indirect/batch.rs`).
 - Three savings in the copies of title memory (off by default), added on 2026-11-28, are adapted from [trustno1-coder/VIctory-NVIDIA](https://github.com/trustno1-coder/VIctory-NVIDIA) (GPL-3.0-or-later, read at commit `923e38c`): taking only the written 4 KiB parts of a page (`G6_PAGE_PARTS`), remembering ranges taken whole (`G6_RANGE_MEMO`) and counting copies as taken after our own writes (`G6_TAKEN_AFTER_OURS`).
 - Removing the title's 30 frames a second (`crates/g6-loader/src/frame_rate.rs`, on by default since 2026-11-28, `G6_FPS=30` keeps the console's rate) is adapted from the same project and commit: the three places in the title's code, their hashes and what replaces them are its findings.
+- Not asking the write watch about view memory already known (`G6_LIGHT_VIEWS`, added on 2026-12-03) follows an idea seen in [ReTerryDavis/ReVIctory](https://github.com/ReTerryDavis/ReVIctory) (GPL-3.0-or-later); the code is written anew.
+- Lower draw distances and quality levels set in memory (`crates/g6-loader/src/quality.rs`, added on 2026-12-03) are adapted from [ReTerryDavis/ReVIctory](https://github.com/ReTerryDavis/ReVIctory) (GPL-3.0-or-later; `victory-loader`'s `detail.rs` and `title_quality.rs`): the places in the title's code, the layout of its settings and the names of its levels are its findings. G6 compares hashes and keeps no bytes of the title.
 - Other parts were prompted by pull requests and issues of VIctory and victory-fork, with their code written anew.
 - Earlier forks report that their changes were developed with [Claude Code](https://claude.com/claude-code).
 
 ## References
 
+- The first constants of the quick checksum in `crates/g6-gpu/src/fast.rs` are those of [wyhash](https://github.com/wangyi-fudan/wyhash), which is in the public domain.
 - **XCL**, by ivall and its contributors (GPL-2.0-only), served as a reference for how the same title behaves under another compatibility layer. Fixes inspired by it were written anew. [ivall/xcl](https://github.com/ivall/xcl) · [xcl-dev/xcl](https://github.com/xcl-dev/xcl)
 
 Third-party notices for code derived from other projects are kept in the headers of the files concerned.

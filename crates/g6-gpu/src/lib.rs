@@ -22,12 +22,16 @@ mod capture;
 #[cfg(windows)]
 mod compose;
 pub mod console;
+#[cfg(windows)]
+mod cores;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod copystat;
 #[cfg(windows)]
 mod debug_hud;
 #[cfg(windows)]
 mod disk;
+#[cfg(windows)]
+mod fast;
 pub mod descriptor;
 pub mod device;
 #[cfg(windows)]
@@ -63,6 +67,8 @@ mod memory;
 #[cfg(windows)]
 mod shadow;
 pub mod signature;
+#[cfg(windows)]
+mod stream;
 #[cfg(windows)]
 mod texture;
 #[cfg(windows)]

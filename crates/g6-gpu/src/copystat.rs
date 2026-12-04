@@ -5,7 +5,7 @@
 
 use std::collections::HashMap;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 
 /// Counters since the last line.
 pub(crate) enum C {
@@ -131,7 +131,28 @@ pub(crate) enum C {
 const COUNTERS: usize = 80;
 static COUNT: [AtomicU64; COUNTERS] = [const { AtomicU64::new(0) }; COUNTERS];
 
+/// Whether the counting is on. Off unless asked for: the clock reads and the
+/// shared counters it takes on every drawing call and every allocation are
+/// processor time out of each frame. `G6_COPYSTAT=1` turns it on, and the
+/// timing mode does. (Tests count from their start.)
+static ON: AtomicBool = AtomicBool::new(cfg!(test));
+
+pub(crate) fn on() -> bool {
+    ON.load(Relaxed)
+}
+
+/// Reads the settings, once the program runs (the allocator below counts
+/// before that and must not allocate to ask).
+pub(crate) fn init() {
+    if std::env::var("G6_COPYSTAT").is_ok_and(|v| v == "1") || std::env::var_os("G6_GPU_TIMING").is_some() {
+        ON.store(true, Relaxed);
+    }
+}
+
 pub(crate) fn add(c: C, n: u64) {
+    if !on() {
+        return;
+    }
     COUNT[c as usize].fetch_add(n, Relaxed);
 }
 
@@ -156,6 +177,9 @@ static WHOLE: Mutex<Option<HashMap<(usize, usize), (u64, u64)>>> = Mutex::new(No
 /// `len` bytes at `src`, memory that is not watched, were copied whole in
 /// `us`.
 pub(crate) fn whole(src: usize, len: usize, us: u64) {
+    if !on() {
+        return;
+    }
     add(C::WholeUs, us);
     let mut map = WHOLE.lock().unwrap_or_else(|e| e.into_inner());
     let e = map.get_or_insert_with(HashMap::new).entry((src, len)).or_insert((0, 0));
@@ -179,6 +203,9 @@ static COMMANDS_BY_WORK: Mutex<Option<HashMap<String, (u64, u64, u64)>>> = Mutex
 /// A command took `ms` on the card (timing run). `op` is its note: the
 /// kind and size first, then the pipeline in brackets, then what it binds.
 pub(crate) fn command_took(op: &str, ms: f64) {
+    if !on() {
+        return;
+    }
     let us = (ms * 1e3) as u64;
     let mut by = COMMANDS_BY_WORK.lock().unwrap_or_else(|e| e.into_inner());
     let e = by.get_or_insert_with(HashMap::new).entry(command_key(op)).or_insert((0, 0, 0));
@@ -202,6 +229,9 @@ fn command_key(op: &str) -> String {
 /// The card was waited for `us` for a submission; `what` names it if it is
 /// the longest since the last line.
 pub(crate) fn card_waited(us: u64, what: impl FnOnce() -> String) {
+    if !on() {
+        return;
+    }
     let (n, t) = match us {
         0..2_000 => (C::CardUnder2, C::CardUnder2Us),
         2_000..8_000 => (C::Card2To8, C::Card2To8Us),
@@ -249,6 +279,9 @@ static COMPARED: Mutex<Option<HashMap<(usize, usize), (u64, u64)>>> = Mutex::new
 /// `len` bytes at `src` were compared after a submission and `written` of
 /// them put back into title memory.
 pub(crate) fn compared(src: usize, len: usize, written: usize) {
+    if !on() {
+        return;
+    }
     let mut map = COMPARED.lock().unwrap_or_else(|e| e.into_inner());
     let e = map.get_or_insert_with(HashMap::new).entry((src, len)).or_insert((0, 0));
     e.0 += 1;
@@ -257,6 +290,9 @@ pub(crate) fn compared(src: usize, len: usize, written: usize) {
 
 /// A copy of `len` bytes from `src` (memory type `kind`) took `us`.
 pub(crate) fn range(src: usize, len: usize, us: u64, kind: u32) {
+    if !on() {
+        return;
+    }
     let mut map = RANGES.lock().unwrap_or_else(|e| e.into_inner());
     let e = map
         .get_or_insert_with(HashMap::new)
@@ -288,6 +324,9 @@ fn block_class(size: usize) -> usize {
 }
 
 fn own(size: usize, made: bool) {
+    if !on() {
+        return;
+    }
     let class = block_class(size);
     if made {
         OWN[class].fetch_add(size as u64, Relaxed);
@@ -309,6 +348,9 @@ const BIG: usize = 32 << 20;
 
 /// A block of [`BIG`] bytes or more was made at `at`, or released there.
 fn big(at: *mut u8, size: usize, made: bool) {
+    if !on() {
+        return;
+    }
     if size < BIG {
         return;
     }
@@ -986,6 +1028,9 @@ pub(crate) fn recorded(started: std::time::Instant) {
 /// A submission is called on this thread (before it waits for the
 /// submission lock).
 pub(crate) fn submission_begins() {
+    if !on() {
+        return;
+    }
     let now = now_us();
     if !SUBMITTED_SINCE.load(Relaxed) && !SUBMITTED_SINCE.swap(true, Relaxed) {
         add(C::UntilSubmitUs, now.saturating_sub(PRESENTED_AT.load(Relaxed)));
@@ -1006,6 +1051,9 @@ pub(crate) fn submission_begins() {
 /// The submission returns; it waited `lock` microseconds for the
 /// submission lock.
 pub(crate) fn submission_ends(lock: u64) {
+    if !on() {
+        return;
+    }
     let now = now_us();
     SUBMITTED_AT.store(now, Relaxed);
     let (user, kernel) = thread_times();
@@ -1022,11 +1070,17 @@ pub(crate) fn submission_ends(lock: u64) {
 
 /// The title calls its present (before our own copy to the window runs).
 pub(crate) fn present_begins() {
+    if !on() {
+        return;
+    }
     add(C::TailUs, now_us().saturating_sub(SUBMITTED_AT.load(Relaxed)));
 }
 
 /// A frame was presented.
 pub(crate) fn presented() {
+    if !on() {
+        return;
+    }
     add(C::Frames, 1);
     PRESENTED_AT.store(now_us(), Relaxed);
     RECORDED_SINCE.store(false, Relaxed);
@@ -1053,6 +1107,9 @@ fn page_faults() -> u64 {
 /// second or more: a 4 s frame after an unlogged 4 s frame showed two
 /// frames' counts as one's).
 pub(crate) fn log(frames: f64) {
+    if !on() {
+        return;
+    }
     let counted = COUNT[C::Frames as usize].swap(0, Relaxed);
     let frames = if counted > 0 { counted as f64 } else { frames };
     static FAULTS: AtomicU64 = AtomicU64::new(0);

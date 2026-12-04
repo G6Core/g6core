@@ -66,7 +66,7 @@ pub(crate) struct Staging {
 /// (memory not watched), or the write-watch asking it was detiled after.
 #[derive(Default)]
 struct Last {
-    hash: Option<blake3::Hash>,
+    hash: Option<[u64; 2]>,
     asked: u64,
     /// The frame a partly mapped texture was last read in.
     partial: Option<u64>,
@@ -74,6 +74,20 @@ struct Last {
     /// ([`Staging::unseen_write`]): it is hashed at every check until this
     /// frame.
     unguarded: u64,
+    /// Whether the title asked for this memory as write-combined (asked
+    /// once): it is then read through a copy ([`crate::stream`]), never in
+    /// place.
+    combined: Option<bool>,
+}
+
+/// Whether the memory at `at` was asked for, or is held, as write-combined.
+fn write_combined(at: *const u8) -> bool {
+    use windows_sys::Win32::System::Memory::{MEMORY_BASIC_INFORMATION, PAGE_WRITECOMBINE, VirtualQuery};
+    // SAFETY: plain data filled in by the query.
+    let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+    // SAFETY: a valid out pointer of the right size.
+    let n = unsafe { VirtualQuery(at.cast(), &mut info, size_of_val(&info)) };
+    n != 0 && (info.Protect | info.AllocationProtect) & PAGE_WRITECOMBINE != 0
 }
 
 // SAFETY: the staging mapping is written only at submission, under
@@ -792,7 +806,7 @@ impl Staging {
             crate::copystat::add(crate::copystat::C::TexHashed, size as u64);
             let changed = with_read(size, |read| {
                 crate::host::copy_mapped(read.as_mut_ptr(), self.memory, size, false);
-                let hash = blake3::hash(read);
+                let hash = crate::fast::mark(read);
                 if last.hash == Some(hash) {
                     return false;
                 }
@@ -810,9 +824,12 @@ impl Staging {
             let _ = changed;
             return size;
         }
-        if through_copy() {
+        // Write-combined memory is read through a copy: in place the
+        // processor fetches it a few bytes at a time.
+        let combined = *last.combined.get_or_insert_with(|| crate::stream::on() && write_combined(self.memory));
+        if combined || through_copy() {
             return with_title(self.memory, size, |tiled| {
-                let hash = blake3::hash(tiled);
+                let hash = crate::fast::mark(tiled);
                 #[cfg(feature = "diagnostics")]
                 crate::copystat::add(crate::copystat::C::TexHashed, size as u64);
                 if last.hash == Some(hash) {
@@ -831,7 +848,7 @@ impl Staging {
         // SAFETY: committed memory of the texture's layout size, and it
         // stays committed while `_mapped` is held.
         let tiled = unsafe { std::slice::from_raw_parts(self.memory, size) };
-        let hash = blake3::hash(tiled);
+        let hash = crate::fast::mark(tiled);
         #[cfg(feature = "diagnostics")]
         crate::copystat::add(crate::copystat::C::TexHashed, size as u64);
         if last.hash == Some(hash) {
@@ -890,7 +907,7 @@ impl Staging {
             if !crate::host::read_into(self.memory, read) {
                 return false;
             }
-            let hash = blake3::hash(read);
+            let hash = crate::fast::mark(read);
             if last.hash != Some(hash) {
                 last.hash = Some(hash);
                 self.detile(read);
@@ -986,11 +1003,12 @@ pub(crate) fn fingerprint(at: u64, len: u64) -> u64 {
     READ.with(|read| {
         let mut read = read.borrow_mut();
         read.resize(PIECES * PIECE, 0);
-        let mut hasher = blake3::Hasher::new();
+        let mut taken = 0;
         let mut take = |from: usize, bytes: usize| {
-            read[..bytes].fill(0);
-            crate::host::copy_mapped(read.as_mut_ptr(), (at as usize + from) as *const u8, bytes, false);
-            hasher.update(&read[..bytes]);
+            let to = &mut read[taken..taken + bytes];
+            to.fill(0);
+            crate::host::copy_mapped(to.as_mut_ptr(), (at as usize + from) as *const u8, bytes, false);
+            taken += bytes;
         };
         if len <= PIECES * PIECE {
             take(0, len);
@@ -1000,11 +1018,8 @@ pub(crate) fn fingerprint(at: u64, len: u64) -> u64 {
             }
             take(len - PIECE, PIECE);
         }
-        let hash = hasher.finalize();
-        let mut first = [0u8; 8];
-        first.copy_from_slice(&hash.as_bytes()[..8]);
         // 0 says "none" to the texture queue (`Recheck`, `checked`).
-        u64::from_le_bytes(first) | 1
+        crate::fast::mark(&read[..taken])[0] | 1
     })
 }
 

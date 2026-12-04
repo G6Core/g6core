@@ -108,6 +108,8 @@ pub fn run(
     }
     // SAFETY: the image stays mapped, and nothing of it has run yet.
     unsafe { frame_rate(&image) };
+    // SAFETY: nothing of the image runs yet.
+    unsafe { quality(&image) };
     g6_loader::report_crashes();
     g6_loader::log_crashes_to(temp.with_file_name("crashes.log"));
     g6_hle::runtime::use_console_timers();
@@ -158,6 +160,46 @@ unsafe fn frame_rate(image: &g6_loader::LoadedImage) {
             }
         }
         Err(why) => println!("frame rate     the title's own, 30 a second: {why}"),
+    }
+}
+
+/// Lower distances and quality levels than the console build's, where asked
+/// (`g6_loader::quality`).
+///
+/// # Safety
+/// No thread runs the image's code yet.
+#[cfg(windows)]
+unsafe fn quality(image: &g6_loader::LoadedImage) {
+    use g6_loader::quality::{Distances, levels, log_levels, number, set_distances, set_levels};
+    let var = |name: &str| std::env::var(name).ok();
+    let distances = Distances {
+        lod_scale: number("G6_LOD_SCALE", var("G6_LOD_SCALE").as_deref(), 0.05..=1.0),
+        small_cull: number("G6_SMALL_CULL", var("G6_SMALL_CULL").as_deref(), 0.25..=16.0),
+        vehicle_bias: number("G6_VEHICLE_LOD_BIAS", var("G6_VEHICLE_LOD_BIAS").as_deref(), -2.0..=4.0),
+    };
+    let size = image.info().size_of_image as usize;
+    if distances != Distances::default() {
+        // SAFETY: the image stays mapped and nothing of it runs yet (the caller).
+        match unsafe { set_distances(image.base(), size, distances) } {
+            Ok(()) => println!(
+                "distances      lodScale {:?}, smallCullThreshold {:?}, vehicleLodBias {:?}",
+                distances.lod_scale, distances.small_cull, distances.vehicle_bias
+            ),
+            Err(why) => println!("distances      the title's own: {why}"),
+        }
+    }
+    if let Some(spec) = var("G6_TITLE_QUALITY").filter(|s| !s.trim().is_empty()) {
+        match levels(&spec) {
+            // SAFETY: as above.
+            Ok(stores) => match unsafe { set_levels(image.base(), size, &stores) } {
+                Ok(()) => println!("quality        held at {spec}"),
+                Err(why) => println!("quality        the title's own: {why}"),
+            },
+            Err(why) => println!("quality        the title's own: G6_TITLE_QUALITY: {why}"),
+        }
+    }
+    if var("G6_QUALITY_LOG").is_some_and(|v| v == "1") {
+        log_levels(image.base());
     }
 }
 

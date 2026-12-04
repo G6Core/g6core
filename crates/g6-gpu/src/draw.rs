@@ -313,16 +313,16 @@ pub(crate) struct State {
     host_heaps: [usize; 2],
     /// Tables made afresh in this list: (table, slot count, contents) → first
     /// dynamic slot and the buffer ownership generation last checked.
-    fresh_tables: std::collections::HashMap<(u64, u32, u64), (u32, u64)>,
+    fresh_tables: std::collections::HashMap<(u64, u32, u64), (u32, u64), crate::fast::Quick>,
     /// The dynamic slots the list holds: title heap, first, count; given
     /// back when the list has run, is reset or released.
     dynamic: Vec<(usize, u32, u32)>,
     /// Root SRVs bound as one-view tables in this list: (title heap, title
     /// address; 0 for none) → current buffer owner and its dynamic slot.
     /// Earlier bindings keep their own slots until this list finishes.
-    root_srv_slots: std::collections::HashMap<(usize, u64), RootSlot>,
+    root_srv_slots: std::collections::HashMap<(usize, u64), RootSlot, crate::fast::Quick>,
     /// Root UAVs bound as one-view tables in this list, likewise.
-    root_uav_slots: std::collections::HashMap<(usize, u64), RootSlot>,
+    root_uav_slots: std::collections::HashMap<(usize, u64), RootSlot, crate::fast::Quick>,
     /// The list ran and its dynamic slots were given back.
     tables_gone: bool,
 }
@@ -1293,7 +1293,10 @@ impl State {
                 None
             };
             if let Some((param, dwords)) = stage.user_data {
-                let mut values = vec![0u32; dwords as usize];
+                // A root signature holds 64 words at most: no list on the
+                // heap for each stage of each draw.
+                let mut room = [0u32; 64];
+                let values = &mut room[..dwords as usize];
                 for u in &t.host.user_data {
                     if let RootType::Other(kind) = u.root {
                         values[u.index as usize] =
@@ -2968,12 +2971,14 @@ impl State {
             }
             // The table and what its entries hold (record words).
             let key = {
-                use std::hash::{Hash, Hasher};
-                let mut h = std::collections::hash_map::DefaultHasher::new();
+                use std::hash::Hasher;
+                let mut h = crate::fast::Fold::default();
                 for k in 0..n {
                     let at = table + u64::from(k) * 32;
                     // SAFETY: a descriptor slot in title memory.
-                    unsafe { (at as *const [u32; 3]).read_unaligned() }.hash(&mut h);
+                    let [tag, index, generation] = unsafe { (at as *const [u32; 3]).read_unaligned() };
+                    h.write_u64(u64::from(tag) | u64::from(index) << 32);
+                    h.write_u32(generation);
                 }
                 (table, n, h.finish())
             };

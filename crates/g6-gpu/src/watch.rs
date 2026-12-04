@@ -150,6 +150,8 @@ pub(crate) fn ask_ahead(ranges: &[(usize, usize)]) {
         .iter()
         .filter(|r| r.0 < r.1)
         .map(|&(start, end)| (start / PAGE, end.div_ceil(PAGE)))
+        // Refused, and by halves again and again: left to `writes`.
+        .filter(|&(first, _)| !known_view(first))
         .collect();
     if pieces.len() < 2 {
         return;
@@ -399,17 +401,22 @@ pub(crate) fn writes(start: usize, end: usize, guarded: bool) -> Option<(u64, Ve
     let mut granularity = 0;
     #[cfg(feature = "diagnostics")]
     let started = std::time::Instant::now();
-    // SAFETY: the answer buffer holds `count` entries.
-    let failed = unsafe {
-        GetWriteWatch(
-            WRITE_WATCH_FLAG_RESET,
-            (first * PAGE) as *const _,
-            (last - first) * PAGE,
-            j.found.as_mut_ptr().cast(),
-            &mut count,
-            &mut granularity,
-        )
-    } != 0;
+    // View memory the guards hold already is refused by Windows, and the
+    // refusal costs as much as an answer.
+    let failed = (guarded && known_view(first)) || {
+        // SAFETY: the answer buffer holds `count` entries.
+        let refused = unsafe {
+            GetWriteWatch(
+                WRITE_WATCH_FLAG_RESET,
+                (first * PAGE) as *const _,
+                (last - first) * PAGE,
+                j.found.as_mut_ptr().cast(),
+                &mut count,
+                &mut granularity,
+            )
+        };
+        refused != 0
+    };
     let guarded = if failed {
         count = 0;
         if !guarded {
@@ -452,6 +459,17 @@ pub(crate) fn writes(start: usize, end: usize, guarded: bool) -> Option<(u64, Ve
 
 /// Guarded blocks of view memory.
 const BLOCK: usize = PAGE;
+
+/// Whether the guards hold `block` (read-only by our hand, or noted absent):
+/// it is view memory, and nothing need be asked of the write watch about a
+/// range that begins there. `G6_LIGHT_VIEWS=0` asks all the same.
+fn known_view(block: usize) -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("G6_LIGHT_VIEWS").is_none_or(|v| v != "0")) && {
+        let g = guards();
+        g.views.contains(&block) || g.protected.contains(&block) || g.absent.contains(&block)
+    }
+}
 
 /// Clean 64 KiB blocks, stored as disjoint, non-adjacent half-open runs.
 /// A cached buffer can cover thousands of consecutive protected blocks.
@@ -530,6 +548,10 @@ struct Guards {
     /// (those views' blocks are in it too): a write to one opens them all.
     /// A write range can be huge (`fread`), so only these are looked up.
     aliased: BTreeSet<usize>,
+    /// First blocks of ranges found to be view memory, until the runtime maps
+    /// or unmaps there. A block the title wrote is no longer `protected`, and
+    /// the question what it is costs as much each time.
+    views: BTreeSet<usize>,
 }
 
 static GUARDS: Mutex<Guards> = Mutex::new(Guards {
@@ -537,6 +559,7 @@ static GUARDS: Mutex<Guards> = Mutex::new(Guards {
     clean: CleanBlocks(BTreeMap::new()),
     absent: BTreeSet::new(),
     aliased: BTreeSet::new(),
+    views: BTreeSet::new(),
 });
 
 fn guards() -> std::sync::MutexGuard<'static, Guards> {
@@ -558,13 +581,14 @@ fn guard(start: usize, end: usize) -> Option<Vec<usize>> {
     let known = !*ASK.get_or_init(|| std::env::var_os("G6_GUARD_ASK").is_some_and(|v| v == "1")) && {
         let g = guards();
         let first = start / BLOCK;
-        g.protected.contains(&first) || g.absent.contains(&first)
+        g.views.contains(&first) || g.protected.contains(&first) || g.absent.contains(&first)
     };
     if !known && !is_view(start, end) {
         return None;
     }
     install();
     let mut g = guards();
+    g.views.insert(start / BLOCK);
     let mut written = Vec::new();
     let (first, last) = (start / BLOCK, end.div_ceil(BLOCK));
     let mut uncommitted_until = first;
@@ -991,6 +1015,10 @@ pub fn title_memory_remapped(at: usize, len: usize) {
     crate::inplace::title_memory_freeing(at, len);
     let mut g = guards();
     let range = at / BLOCK..at.saturating_add(len).div_ceil(BLOCK);
+    let views: Vec<usize> = g.views.range(range.clone()).copied().collect();
+    for block in views {
+        g.views.remove(&block);
+    }
     let absent: Vec<usize> = g.absent.range(range.clone()).copied().collect();
     for block in absent {
         g.absent.remove(&block);
@@ -1008,7 +1036,7 @@ pub fn title_memory_remapped(at: usize, len: usize) {
 
 /// Registers the handler that takes writes to guarded blocks, once, ahead
 /// of the crash reporter's.
-fn install() {
+pub(crate) fn install() {
     use windows_sys::Win32::Foundation::{EXCEPTION_ACCESS_VIOLATION, NTSTATUS};
     use windows_sys::Win32::System::Diagnostics::Debug::{
         AddVectoredExceptionHandler, EXCEPTION_CONTINUE_EXECUTION, EXCEPTION_CONTINUE_SEARCH,
@@ -1018,27 +1046,35 @@ fn install() {
         // SAFETY: the system passes the exception being dispatched.
         let r = unsafe { &*(*info).ExceptionRecord };
         const WRITE: usize = 1;
-        if r.ExceptionCode != EXCEPTION_ACCESS_VIOLATION as NTSTATUS
-            || r.NumberParameters < 2
-            || r.ExceptionInformation[0] != WRITE
-        {
-            return EXCEPTION_CONTINUE_SEARCH;
+        const GUARD_PAGE: u32 = 0x8000_0001;
+        const IN_PAGE: u32 = 0xc000_0006;
+        let violation = r.ExceptionCode == EXCEPTION_ACCESS_VIOLATION as NTSTATUS;
+        if violation && r.NumberParameters >= 2 && r.ExceptionInformation[0] == WRITE {
+            let at = r.ExceptionInformation[1];
+            // Held across both checks: another thread may have opened the
+            // block since this one faulted, and a copy may have guarded it
+            // again since (then it is ours again, not read-only for some
+            // other reason).
+            let mut g = guards();
+            if open(&mut g, at, at + 1) {
+                #[cfg(feature = "diagnostics")]
+                crate::copystat::add(crate::copystat::C::GuardFaults, 1);
+                return EXCEPTION_CONTINUE_EXECUTION;
+            }
+            if writable(at) {
+                return EXCEPTION_CONTINUE_EXECUTION;
+            }
         }
-        let at = r.ExceptionInformation[1];
-        // Held across both checks: another thread may have opened the block
-        // since this one faulted, and a copy may have guarded it again since
-        // (then it is ours again, not read-only for some other reason).
-        let mut g = guards();
-        if open(&mut g, at, at + 1) {
-            #[cfg(feature = "diagnostics")]
-            crate::copystat::add(crate::copystat::C::GuardFaults, 1);
-            return EXCEPTION_CONTINUE_EXECUTION;
+        // A fault among our copies of title memory ends the copy.
+        if violation || r.ExceptionCode as u32 == GUARD_PAGE || r.ExceptionCode as u32 == IN_PAGE {
+            // SAFETY: the context of the faulting thread, ours to change.
+            let context = unsafe { &mut *(*info).ContextRecord };
+            if let Some(on) = crate::stream::way_out(context.Rip as usize) {
+                context.Rip = on as u64;
+                return EXCEPTION_CONTINUE_EXECUTION;
+            }
         }
-        if writable(at) {
-            EXCEPTION_CONTINUE_EXECUTION
-        } else {
-            EXCEPTION_CONTINUE_SEARCH
-        }
+        EXCEPTION_CONTINUE_SEARCH
     }
     static ONCE: std::sync::Once = std::sync::Once::new();
     // SAFETY: the handler only touches our guard state and protections.
